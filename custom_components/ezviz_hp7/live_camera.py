@@ -217,6 +217,10 @@ VIDEO_QUEUE_SIZE = 4096
 # legitimately take ~60 s on a low-bitrate stream before the first byte.
 FIRST_OUTPUT_TIMEOUT = 90.0
 OUTPUT_STALL_TIMEOUT = 30.0
+# Bound backpressure independently of ffmpeg's output timeout. Once drain()
+# blocks, the relay no longer reaches its next timed stdout read.
+CLIENT_WRITE_TIMEOUT = 10.0
+SNAPSHOT_TIMEOUT = 10.0
 # Upper bound on the GOP cache (#37). A 1 Mbit/s stream with a 30 s keyframe
 # interval accumulates ~4 MB per GOP; 8 MB covers that with headroom. If a
 # GOP exceeds this the cache is dropped for that GOP (new viewers fall back
@@ -411,6 +415,22 @@ def _is_offline_error(exc: BaseException) -> bool:
         or "host is unreachable" in text
         or "network is unreachable" in text
     )
+
+
+async def _reap_ffmpeg(proc: asyncio.subprocess.Process) -> None:
+    """Stop our child even on cancellation. Drain buffered stdout before wait."""
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        async with asyncio.timeout(FFMPEG_KILL_TIMEOUT):
+            if proc.stdout is not None:
+                await proc.stdout.read()
+            await proc.wait()
+    except TimeoutError:
+        _LOGGER.warning("HP7 ffmpeg cleanup timed out (pid=%s)", proc.pid)
 
 
 def _free_local_port() -> int:
@@ -1933,7 +1953,13 @@ class Hp7StreamRelay:
                 got_output = True
                 try:
                     writer.write(data)
-                    await writer.drain()
+                    async with asyncio.timeout(CLIENT_WRITE_TIMEOUT):
+                        await writer.drain()
+                except TimeoutError:
+                    # close() alone would keep trying to flush the same bytes.
+                    writer.transport.abort()
+                    _LOGGER.debug("Hp7StreamRelay: client write stalled, dropping viewer")
+                    break
                 except (ConnectionResetError, BrokenPipeError):
                     break
         except Exception as exc:
@@ -1955,6 +1981,8 @@ class Hp7StreamRelay:
                     qs.remove(q)
                 except ValueError:
                     pass
+                self._q_last_drain.pop(id(q), None)
+                self._q_resync.discard(id(q))
             for lst in (v_listener, a_listener, raw_listener):
                 if lst is not None:
                     try:
@@ -1964,28 +1992,16 @@ class Hp7StreamRelay:
             self._active_clients = max(0, self._active_clients - 1)
             self._arm_idle_timer()
 
+            # The sender threads stop on the event or socket close. Joining
+            # them here can stall every other viewer on the event loop.
             if proc is not None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=FFMPEG_KILL_TIMEOUT)
-                except (asyncio.TimeoutError, Exception):
-                    pass
-            for listener in (v_listener, a_listener):
-                if listener is not None:
-                    try:
-                        listener.close()
-                    except OSError:
-                        pass
-            for t in threads:
-                t.join(timeout=2.0)
+                await _reap_ffmpeg(proc)
             try:
                 writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
+                async with asyncio.timeout(FFMPEG_KILL_TIMEOUT):
+                    await writer.wait_closed()
+            except (TimeoutError, ConnectionError):
+                writer.transport.abort()
             _LOGGER.debug("Hp7StreamRelay: client %s closed", peer)
 
 
@@ -2010,6 +2026,8 @@ class Hp7LiveCamera(Camera):
         self._stream_mode = (stream_mode or "mjpeg").lower()
         self._ffmpeg_path = ffmpeg_path
         self._attr_unique_id = f"{DOMAIN}_{serial}_live"
+        self._snapshot_task: asyncio.Task | None = None
+        self._snapshot_waiters = 0
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -2095,10 +2113,27 @@ class Hp7LiveCamera(Camera):
         """
         if self._relay.port == 0:
             return None
+        # Simultaneous preview requests can share the same full-size JPEG.
+        task = self._snapshot_task
+        if task is None:
+            task = asyncio.create_task(self._capture_snapshot())
+            self._snapshot_task = task
+        self._snapshot_waiters += 1
+        try:
+            return await asyncio.shield(task)
+        finally:
+            self._snapshot_waiters -= 1
+            if not self._snapshot_waiters:
+                self._snapshot_task = None
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    async def _capture_snapshot(self) -> bytes | None:
         url = self._relay.stream_url
         try:
             proc = await asyncio.create_subprocess_exec(
-                "ffmpeg",
+                self._ffmpeg_path,
                 "-y",
                 "-hide_banner",
                 "-loglevel",
@@ -2123,14 +2158,13 @@ class Hp7LiveCamera(Camera):
             _LOGGER.debug("Hp7LiveCamera: ffmpeg snapshot spawn failed: %s", exc)
             return None
         try:
-            data, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+            async with asyncio.timeout(SNAPSHOT_TIMEOUT):
+                data, _ = await proc.communicate()
+        except TimeoutError:
             _LOGGER.debug("Hp7LiveCamera: snapshot ffmpeg timed out")
             return None
+        finally:
+            await _reap_ffmpeg(proc)
         return data or None
 
 
