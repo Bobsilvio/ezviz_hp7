@@ -51,20 +51,24 @@ def _build_ffmpeg_cmd(
     on the LAN path (decoding started on pre-keyframe slack). Credit
     albrzmr for the tuning.
 
-    ``-analyzeduration`` / ``-probesize`` are set explicitly and large:
-    HPD7 HEVC starts mid-GOP and ffmpeg needs to see a full IDR with its
-    VPS/SPS/PPS parameter sets before it can determine the frame size
-    (#39 alex66a-hub — "Could not find codec parameters ... unspecified
-    size"). We must NOT use ``-fflags +nobuffer`` here: nobuffer forces
-    analyzeduration to 0, so ffmpeg gives up before the first keyframe.
-    These are a *ceiling*, not a fixed wait — ffmpeg starts emitting as
-    soon as it has decoded the parameter sets.
+    ``-analyzeduration`` / ``-probesize`` are set explicitly: ffmpeg needs
+    to see a full IDR with its VPS/SPS/PPS parameter sets before it can
+    determine the frame size (#39 alex66a-hub — "Could not find codec
+    parameters ... unspecified size"). We must NOT use ``-fflags +nobuffer``
+    here: nobuffer forces analyzeduration to 0, so ffmpeg gives up before
+    the first keyframe.
+
+    1 s is enough, and 10 s was measurably worse. The relay hands every new
+    client a GOP that starts on a random-access point with the parameter
+    sets prepended (#51), and its MPEG-TS repeats PAT/PMT every second. The
+    10 s window was not a ceiling in practice: ffmpeg used ~6.5 s of it on
+    every viewer, cold or warm.
     """
     return [
         ffmpeg_path,
         "-loglevel", "warning",
-        "-analyzeduration", "10000000",
-        "-probesize", "10000000",
+        "-analyzeduration", "1000000",
+        "-probesize", "1000000",
         "-f", "mpegts",
         "-fflags", "+discardcorrupt",
         "-i", upstream_url,

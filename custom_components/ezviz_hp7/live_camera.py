@@ -1743,10 +1743,19 @@ class Hp7StreamRelay:
                     # to 0, so ffmpeg gives up before it sees a full HEVC IDR
                     # with its VPS/SPS/PPS and can't determine the frame size
                     # ("Could not find codec parameters ... unspecified size",
-                    # #39 HPD7). A large analyzeduration/probesize is a ceiling,
-                    # not a fixed wait — it starts as soon as params are known.
+                    # #39 HPD7).
+                    #
+                    # The probe window is 1 s, not 10 s, because on this
+                    # input it does not act as a ceiling: the PS also
+                    # declares the mislabelled MP2 audio, which never yields
+                    # codec parameters, so ffmpeg probes until the limit
+                    # every time. At 10 s that cost ~4 s of wall time before
+                    # the first output, cold or warm. 1 s is enough because
+                    # every client starts on _gop_snapshot(), a random-access
+                    # point with VPS/SPS/PPS prepended (#51), so the frame
+                    # size is known at once.
                     "-fflags", "+genpts", "-flags", "low_delay",
-                    "-analyzeduration", "10000000", "-probesize", "10000000",
+                    "-analyzeduration", "1000000", "-probesize", "1000000",
                     # NO wall-clock re-timestamping on this input. It is a
                     # real MPEG-PS container that already carries correct
                     # timestamps; stamping by arrival instead collapses the
